@@ -237,6 +237,19 @@ consistently even if the original KV was wrong.
 The fixed A5 evaluation used CANN 9.3.0. The model uses the three-argument form of
 `pl.reg.mask_or`, which requires the newer compiler.
 
+For the frozen revisions, `build-toolchain.sh` accommodates CANN headers that
+expose CCU primitives in `hcomm::ccu`. The A5 compiler adapter omits the two
+MegaMoE timeout prints in temporary sources, preserving the timeout traps.
+The CANN frontend can intermittently crash with exit code 139 on the
+generated `idx_publish_pool_rows` kernels. Only this failure is retried,
+with a warning on each retry and up to 48 identical attempts in total.
+
+The pinned serving adapter imports the prefill graph at the local prefill
+capacity and restores decode's MoE layout afterwards. For an eight-request
+capture this means 4,096 prefill rows per card and 64 serving decode rows.
+Run `dump --ep8-perf --precompile-only` on CPU before reserving devices.
+The performance graph still uses the requested per-card batch size.
+
 Use a fresh work directory for the mainline pin. Run `sync` and `prepare`
 to build its programs, then capture matching KV with `dump` or
 `run --dump-if-missing`. The [shared A5 cache](#shared-a5-cache) still

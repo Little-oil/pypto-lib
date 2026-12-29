@@ -372,6 +372,64 @@ def _check_serving_engram(resources: Any, tables: EngramHashTables) -> None:
     validate_engram_inputs(tables, actual_inputs)
 
 
+_MOE_MODULES = (
+    "gate", "hc", "expert_routed", "expert_shared", "mega_moe", "decode_moe",
+    "dspark_attn", "dspark_drafter", "prefill_moe", "prefill_layer", "prefill_fwd",
+)
+
+
+@contextmanager
+def _prefill_imports(config, argv):
+    """Isolate import-time MoE widths as in pypto-serving 0db001b."""
+    package = "models.deepseek_v4_1_flash"
+    parent = vars(importlib.import_module(package))
+    names = [name for short in _MOE_MODULES for name in (short, f"{package}.{short}")]
+    saved = {name: sys.modules.pop(name) for name in names if name in sys.modules}
+    attrs = {name: parent.pop(name) for name in _MOE_MODULES if name in parent}
+    original_argv, tokens = sys.argv, config.MOE_TOKENS
+    try:
+        sys.argv = argv
+        yield importlib.import_module(f"{package}.prefill_fwd")
+    finally:
+        sys.argv = original_argv
+        config.set_moe_tokens(tokens)
+        for name in names:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved)
+        for name in _MOE_MODULES:
+            parent.pop(name, None)
+        parent.update(attrs)
+
+
+def _prefill_compiler(runner, original):
+    """Adapt the serving revision that still expects one shared decode/prefill extent."""
+    def compile_prefill(compiler, lib_root, topology, *, dspark=False):
+        decode = runner.SegmentTopology.for_decode(
+            tp=topology.tp, dp=topology.dp, lm_head_tp=topology.lm_head_tp,
+        )
+        runner.load_segment_modules(lib_root, decode)
+        config = sys.modules["config"]
+        if not hasattr(config, "set_moe_tokens") or topology.local_capacity == decode.local_capacity:
+            return original(compiler, lib_root, topology, dspark=dspark)
+        requests = runner._MAX_REQUESTS_PER_DP
+        argv = [
+            sys.argv[0], "--tp", str(topology.tp), "--lm-head-tp", str(topology.lm_head_tp),
+            "--ep", str(topology.world), "--dp", str(topology.dp),
+            "--capacity", str(topology.local_capacity), "--max-requests", str(requests),
+        ]
+        with _prefill_imports(config, argv) as module:
+            if (module.CAPACITY, module.RANKS) != (topology.local_capacity, topology.world):
+                raise ValueError("Prefill capacity or expert topology differs from serving")
+            if module.PREFILL_REQUEST_CAPACITY != requests or module.MOE_TOKENS != topology.local_capacity:
+                raise ValueError("Prefill request or MoE extent differs from serving")
+            name = "v41_prefill_fwd_dspark" if dspark else "v41_prefill_fwd"
+            entry = module.l3_prefill_fwd_dspark if dspark else module.l3_prefill_fwd
+            with runner._engram_projection_codegen():
+                return compiler.compile(name, entry), tuple(entry.param_names)
+
+    return compile_prefill
+
+
 @contextmanager
 def _patch_serving_for_eval(
     *,
@@ -403,6 +461,8 @@ def _patch_serving_for_eval(
         validate_engram_tables(engram_tables, mode=engram_mode)
     orig_load_seg = srv_runner.load_segment_modules
     orig_precompile_load_seg = srv_precompile.load_segment_modules
+    orig_prefill = srv_runner.compile_prefill_fwd
+    orig_precompile_prefill = srv_precompile.compile_prefill_fwd
     orig_kc_compile = srv_compiler.KernelCompiler.compile
     orig_host_engram_init = srv_meta.HostEngramResources.__init__
     orig_res_engram_cls = srv_meta.ResidentEngramWeights
@@ -548,6 +608,11 @@ def _patch_serving_for_eval(
 
         srv_runner.load_segment_modules = _patched_load_segment_modules
         srv_precompile.load_segment_modules = _patched_load_segment_modules
+        from scripts.v41_dspark_eval.versions import pinned_sources
+
+        if pinned_sources("pypto_serving")["pypto_serving"] == "e4173a7bc00de475894555ca1ca7e08a06e91ce3":
+            srv_runner.compile_prefill_fwd = _prefill_compiler(srv_runner, orig_prefill)
+            srv_precompile.compile_prefill_fwd = srv_runner.compile_prefill_fwd
 
         def _checked_host_engram_init(self, mdir, topology, tokenizer, *, compiled_rows):
             if engram_tables is None or compiled_rows != engram_tables.table_rows:
@@ -963,6 +1028,8 @@ def _patch_serving_for_eval(
     finally:
         srv_runner.load_segment_modules = orig_load_seg
         srv_precompile.load_segment_modules = orig_precompile_load_seg
+        srv_runner.compile_prefill_fwd = orig_prefill
+        srv_precompile.compile_prefill_fwd = orig_precompile_prefill
         srv_compiler.KernelCompiler.compile = orig_kc_compile
         srv_meta.HostEngramResources.__init__ = orig_host_engram_init
         srv_meta.ResidentEngramWeights = orig_res_engram_cls

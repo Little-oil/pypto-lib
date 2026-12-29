@@ -107,6 +107,39 @@ build() {
     taskset -c "$cpus" cmake --build "$2" --target "$3" --parallel "$jobs"
 }
 build "$PYPTO_SRC" "$PYPTO_SRC/build" pypto_core
+# The frozen host registration unit names AscendC::ccu. Some CANN 9.3
+# installations expose the same primitives in hcomm::ccu instead.
+if [[ $(git -C "$SIMPLER_ROOT" rev-parse HEAD) == 376e79aea27eeddfdc229483d07ec1e67e56cc7a ]]; then
+    compat="$SIMPLER_ROOT/build/v41-ccu"
+    mkdir -p "$compat"
+    cat >"$compat/namespace.h" <<'HEADER'
+namespace hcomm { namespace ccu {} }
+namespace AscendC { namespace ccu = ::hcomm::ccu; }
+HEADER
+    cat >"$compat/compile.sh" <<'LAUNCHER'
+#!/usr/bin/env bash
+set -e
+header="$ASCEND_HOME_PATH/include/hcomm/ccu/ccu_primitives.hpp"
+if [[ " $* " == *"/ccu_domain_registration_hcomm.cpp "* && -r "$header" ]] &&
+   grep -Eq '^[[:space:]]*namespace hcomm[[:space:]]*\{' "$header" &&
+   ! grep -Eq '^[[:space:]]*namespace AscendC[[:space:]]*\{' "$header"; then
+    exec "$@" -include "$(dirname "$0")/namespace.h"
+fi
+exec "$@"
+LAUNCHER
+    launcher="bash;$compat/compile.sh"
+    if [[ -n ${CMAKE_CXX_COMPILER_LAUNCHER:-} ]]; then
+        launcher="$launcher;$CMAKE_CXX_COMPILER_LAUNCHER"
+    fi
+    # CMake reads the environment only on the first configure. Also
+    # update host caches left by an earlier failed build.
+    for host in "$SIMPLER_ROOT"/build/cache/a5/onboard/*/host; do
+        [[ -e "$host/CMakeCache.txt" ]] || continue
+        cmake -S "$SIMPLER_ROOT/src/a5/platform/onboard/host" -B "$host" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher"
+    done
+    export CMAKE_CXX_COMPILER_LAUNCHER="$launcher"
+fi
 build "$SIMPLER_ROOT" "$SIMPLER_ROOT/build/native" build_package_a5
 # A missing cross compiler can cause RuntimeBuilder to skip the A5 target.
 for binary in aicore_kernel.o libaicpu_kernel.so libhost_runtime.so; do

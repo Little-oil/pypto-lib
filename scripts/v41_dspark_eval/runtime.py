@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 import zipfile
 from typing import Any
 
@@ -843,14 +844,61 @@ def worker_capacity_at_init():
         task_interface.CallConfig = original_config
 
 
+_MEGAMOE_PIN = "4c1cebccacf7f08a7afcdc7ae221a0492370439a"
+_TIMEOUT_PRINTS = ("            print_timeout();", "            print_timeout;")
+_POOL_ROW_KERNELS = {"idx_publish_pool_rows.cpp", "idx_publish_pool_rows_0.cpp"}
+_POOL_ROW_ATTEMPTS = 48
+
+
+def _text_only_megamoe(source: Path, kernels: Path, directory: Path) -> Path:
+    """Backport the timeout trap behavior of #2417 to the frozen model only."""
+    original = kernels / "megamoe.cpp"
+    if source != original and (
+        source.name != "entry.cpp" or '#include "megamoe.cpp"' not in source.read_text(encoding="utf-8")
+    ):
+        return source
+
+    text = original.read_text(encoding="utf-8")
+    for call in _TIMEOUT_PRINTS:
+        if text.count(call) != 1:
+            raise ValueError("Unexpected MegaMoE timeout handler in pinned model")
+        # Keep the line continuation of DG_SIMT_WAIT_UNTIL and both hardware traps.
+        text = text.replace(call, "            (void)0;")
+    isolated = directory / original.name
+    isolated.write_text(text, encoding="utf-8")
+    if source == original:
+        return isolated
+    # The generated entry uses a quoted include, resolved relative to its own directory.
+    return Path(shutil.copyfile(source, directory / source.name))
+
+
+def _compile_incore(run, compiler, cmd, output, label, **kwargs):
+    """Retry only the intermittent CANN A5 frontend crash on identical inputs."""
+    if label != "Incore" or compiler.platform != "a5" or Path(cmd[-1]).name not in _POOL_ROW_KERNELS:
+        return run(compiler, cmd, output, label, **kwargs)
+    for attempt in range(1, _POOL_ROW_ATTEMPTS + 1):
+        try:
+            return run(compiler, cmd, output, label, **kwargs)
+        except RuntimeError as exc:
+            if attempt == _POOL_ROW_ATTEMPTS or "clang frontend command failed with exit code 139" not in str(exc):
+                raise
+            warnings.warn(
+                f"CANN frontend crashed on {cmd[-1]}, retrying ({attempt}/{_POOL_ROW_ATTEMPTS - 1})",
+                RuntimeWarning,
+            )
+            output.unlink(missing_ok=True)
+
+
 @contextmanager
 def a5_text_only_assertions():
     """Keep assertion checks in the text-only A5 image on both compiler revisions."""
     from pypto.runtime import device_runner
 
     from scripts.v41_dspark_eval.data_io import repo_root
+    from scripts.v41_dspark_eval.versions import pinned_sources
 
-    model_kernels = repo_root() / "models/deepseek_v4_1_flash/kernels"
+    model_kernels = (repo_root() / "models/deepseek_v4_1_flash/kernels").resolve()
+    adapt_megamoe = pinned_sources("pypto_lib")["pypto_lib"] == _MEGAMOE_PIN
     # Prefill includes lightning_indexer.cpp under a separate compile-time definition.
     sources = ("sample_topk.cpp", "lightning_indexer.cpp", "prefill_lightning_indexer.cpp")
     text_only = {(model_kernels / name).resolve() for name in sources}
@@ -860,12 +908,18 @@ def a5_text_only_assertions():
         # PyPTO uses a private temporary directory per incore compilation.
         # Keep linker GC confined to the same source files as the header.
         header = output.parent / "v41_text_assert.h"
-        if compiler.platform == "a5" and label == "Incore" and Path(cmd[-1]).resolve() in text_only:
-            header.write_text(_TEXT_ONLY_ASSERT, encoding="utf-8")
-            cmd = [cmd[0], "-fdata-sections", "-ffunction-sections", "-include", str(header), *cmd[1:]]
+        if compiler.platform == "a5" and label == "Incore":
+            source = Path(cmd[-1]).resolve()
+            if source in text_only:
+                header.write_text(_TEXT_ONLY_ASSERT, encoding="utf-8")
+                cmd = [cmd[0], "-fdata-sections", "-ffunction-sections", "-include", str(header), *cmd[1:]]
+            elif adapt_megamoe:
+                isolated = _text_only_megamoe(source, model_kernels, output.parent)
+                if isolated != source:
+                    cmd = [*cmd[:-1], str(isolated)]
         elif compiler.platform == "a5" and label == "Incore-link" and header.is_file():
             cmd = [cmd[0], "--gc-sections", *cmd[1:]]
-        return original_run(compiler, cmd, output, label, **kwargs)
+        return _compile_incore(original_run, compiler, cmd, output, label, **kwargs)
 
     try:
         device_runner.KernelCompiler._run = run
@@ -1099,6 +1153,7 @@ def suite_build_identity(*, portable: bool = False) -> str:
     """Bind cached programs to the model, entry, and effective A5 build tools."""
     root = bootstrap_python_paths()
     from pypto.jit._toolchain import capture_toolchain
+    from scripts.v41_dspark_eval.versions import pinned_sources
 
     tools = capture_toolchain("a5", "host_build_graph")
     if not tools.usable:
@@ -1111,8 +1166,6 @@ def suite_build_identity(*, portable: bool = False) -> str:
         import pypto
         import simpler
         import simpler_setup
-
-        from scripts.v41_dspark_eval.versions import pinned_sources
 
         tool_id = (
             pinned_sources(*_BUILD_INPUTS), tools.schema, tools.pto_isa, tools.ptoas, tools.device_toolchain,
@@ -1127,6 +1180,8 @@ def suite_build_identity(*, portable: bool = False) -> str:
         _TEXT_ONLY_ASSERT,
         tool_id,
     )
+    if pinned_sources("pypto_lib")["pypto_lib"] == _MEGAMOE_PIN:
+        inputs += ((_MEGAMOE_PIN, _TIMEOUT_PRINTS),)
     if os.getenv("V41_EVAL_VERSION_MODE") == "latest":
         inputs += (
             _GRAPH_CALENDAR_ABI, GROUP_REWRITE_VERSION,
